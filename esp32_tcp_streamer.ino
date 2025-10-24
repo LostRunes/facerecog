@@ -1,13 +1,9 @@
-// ESP32-CAM TCP JPEG streamer
-// Put your SSID and PASS below
+// ESP32-CAM TCP JPEG streamer (optimized for low lag)
 #include "esp_camera.h"
 #include <WiFi.h>
 
-// === CAMERA MODEL: set AI_THINKER for most ESP32-CAM MB boards ===
 #define CAMERA_MODEL_AI_THINKER
-//#include "camera_pins.h" // We'll define pins below if needed
 
-// If your board doesn't have camera_pins.h, below are AI-Thinker pins (uncomment):
 #define PWDN_GPIO_NUM     32
 #define RESET_GPIO_NUM    -1
 #define XCLK_GPIO_NUM      0
@@ -27,8 +23,6 @@
 
 const char* ssid = "Padhlo Gadho";
 const char* password = "random1234";
-
-// TCP server port
 const uint16_t PORT = 8000;
 
 WiFiServer server(PORT);
@@ -39,7 +33,7 @@ void startCameraServer() {
 
 void setup() {
   Serial.begin(115200);
-  Serial.println();
+
   // Camera init
   camera_config_t config;
   config.ledc_channel = LEDC_CHANNEL_0;
@@ -63,22 +57,21 @@ void setup() {
   config.xclk_freq_hz = 20000000;
   config.pixel_format = PIXFORMAT_JPEG;
 
-  // lower res for lower latency
-  config.frame_size = FRAMESIZE_SVGA; // try QQVGA,QVGA,VGA,SVGA,UXGA - smaller = faster
-  config.jpeg_quality = 12; // 0-63 (lower is better quality). Reduce to 10-20 for speed
-  config.fb_count = 2; // 1 or 2
+  // ⚡ Optimized for speed
+  config.frame_size = FRAMESIZE_QVGA; // 320x240
+  config.jpeg_quality = 25;           // 0-63 (lower = better quality)
+  config.fb_count = 1;                // single framebuffer
+  config.grab_mode = CAMERA_GRAB_LATEST; // always get latest frame
 
-  esp_err_t err = esp_camera_init(&config);
-  if (err != ESP_OK) {
-    Serial.printf("Camera init failed with error 0x%x", err);
+  if (esp_camera_init(&config) != ESP_OK) {
+    Serial.println("Camera init failed!");
     while (1) delay(1000);
   }
 
   // Connect WiFi
-  WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, password);
   Serial.print("Connecting to WiFi");
-  uint8_t cnt=0;
+  uint8_t cnt = 0;
   while (WiFi.status() != WL_CONNECTED) {
     delay(500);
     Serial.print(".");
@@ -88,59 +81,46 @@ void setup() {
   Serial.print("Connected. IP: ");
   Serial.println(WiFi.localIP());
 
-  // Start TCP server
   startCameraServer();
   Serial.printf("TCP server listening on port %u\n", PORT);
 }
 
 void loop() {
-  WiFiClient client = server.available(); // check for incoming client
+  WiFiClient client = server.available();
   if (client) {
     Serial.println("Client connected");
-    client.setNoDelay(true); // disable Nagle for lower latency
+    client.setNoDelay(true);
+
     while (client.connected()) {
-      camera_fb_t * fb = NULL;
-      // Capture
-      fb = esp_camera_fb_get();
-      if (!fb) {
-        Serial.println("Camera capture failed");
-        delay(50);
-        continue;
-      }
+      camera_fb_t * fb = esp_camera_fb_get();
+      if (!fb) { delay(10); continue; }
 
-      // Send 4-byte big-endian length then JPEG data
       uint32_t len = fb->len;
-      uint8_t header[4];
-      header[0] = (len >> 24) & 0xFF;
-      header[1] = (len >> 16) & 0xFF;
-      header[2] = (len >> 8) & 0xFF;
-      header[3] = (len) & 0xFF;
+      uint8_t header[4] = {
+        (uint8_t)(len >> 24),
+        (uint8_t)(len >> 16),
+        (uint8_t)(len >> 8),
+        (uint8_t)(len)
+      };
 
-      // write header
-      if (!client.write(header, 4)) {
-        Serial.println("Failed to send header");
-        esp_camera_fb_return(fb);
-        break;
-      }
-      // write frame
+      if (!client.write(header, 4)) { esp_camera_fb_return(fb); break; }
+
       size_t written = 0;
       const uint8_t* buf = fb->buf;
       while (written < len) {
-        size_t toWrite = min((size_t)1024, (size_t)(len - written));
+        size_t toWrite = min((size_t)512, (size_t)(len - written)); // smaller chunks
         int w = client.write(buf + written, toWrite);
-        if (w <= 0) {
-          Serial.println("Write failed during frame");
-          break;
-        }
+        if (w <= 0) break;
         written += w;
       }
-      esp_camera_fb_return(fb);
 
-      // optional: a tiny delay to control FPS
-      delay(50); // ~20 FPS. Increase for lower CPU usage or decrease for lower latency
+      esp_camera_fb_return(fb);
+      delay(33); // ~30 FPS cap
     }
+
     Serial.println("Client disconnected");
     client.stop();
   }
-  delay(10);
+
+  delay(1);
 }
